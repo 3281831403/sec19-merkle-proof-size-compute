@@ -1,64 +1,69 @@
-"""Audit path sizing service (initial implementation).
+"""Audit path sizing service.
 
-The service warms a bounded cache of per leaf audit path sizes for a prefix of
-the log and answers later leaves with the average of the cached sizes. Short
-logs fit entirely inside the cache and are answered exactly.
+The size of a leaf's audit inclusion path is a deterministic function of the
+current log length and the leaf index: at every level the interval [lo, hi) is
+split at the largest power of two strictly smaller than its span, and the path
+gains one 32-byte hash per split. Nothing about the payloads or digest
+generation affects it, so a learned cache can only approximate it and goes
+stale as the append-only log grows past the cache window.
+
+The model therefore stores only the current leaf count and answers every query
+by recomputing the exact depth. Accuracy stays 1.0 at every log length and the
+serialized model is a fixed seven bytes regardless of growth.
 """
 
 import struct
 
-_CAPACITY = 64
 HASH_BYTES = 32
-_MAGIC = b"MP1"
+_MAGIC = b"MP2"
+_HEADER = struct.Struct(">I")
 
 
-def _path_len(lo, hi, index):
-    total = 0
+def _path_len(leaves, index):
+    """Number of 32-byte hashes on the inclusion path of ``index``.
+
+    Mirrors the reference recursion: split [lo, hi) at the largest power of
+    two strictly smaller than the span and descend toward ``index``.
+    """
+    lo, hi = 0, int(leaves)
+    depth = 0
     while hi - lo > 1:
         span = hi - lo
         k = 1
         while k * 2 < span:
             k *= 2
-        total += 1
+        depth += 1
         if index < lo + k:
             hi = lo + k
         else:
             lo = lo + k
-    return total
+    return depth
 
 
 def fit(samples):
     leaves = 0
     for index, _payload, _digest in samples:
-        if int(index) + 1 > leaves:
-            leaves = int(index) + 1
-    snapshot = min(leaves, _CAPACITY)
-    sizes = [HASH_BYTES * _path_len(0, snapshot, index) for index in range(snapshot)]
-    average = int(round(sum(sizes) / len(sizes))) if sizes else 0
-    return {"leaves": leaves, "sizes": sizes, "average": average}
+        position = int(index) + 1
+        if position > leaves:
+            leaves = position
+    return {"leaves": leaves}
 
 
 def score(model, queries):
-    sizes = model["sizes"]
-    average = model["average"]
+    leaves = int(model["leaves"])
     out = []
     for query in queries:
         index = int(query)
-        out.append(sizes[index] if 0 <= index < len(sizes) else average)
+        out.append(HASH_BYTES * _path_len(leaves, index))
     return out
 
 
 def serialize(model):
-    sizes = model["sizes"]
-    parts = [_MAGIC, struct.pack(">IHH", int(model["leaves"]), len(sizes), int(model["average"]))]
-    for size in sizes:
-        parts.append(struct.pack(">H", int(size)))
-    return b"".join(parts)
+    return _MAGIC + _HEADER.pack(int(model["leaves"]))
 
 
 def deserialize(data):
-    if data[:3] != _MAGIC:
+    if data[: len(_MAGIC)] != _MAGIC:
         raise ValueError("unsupported audit sizing format")
-    leaves, count, average = struct.unpack(">IHH", data[3:11])
-    sizes = [struct.unpack(">H", data[11 + 2 * i:13 + 2 * i])[0] for i in range(count)]
-    return {"leaves": int(leaves), "sizes": sizes, "average": int(average)}
+    (leaves,) = _HEADER.unpack(data[len(_MAGIC): len(_MAGIC) + _HEADER.size])
+    return {"leaves": int(leaves)}
